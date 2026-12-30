@@ -1369,11 +1369,18 @@ document.getElementById('app').addEventListener('touchcancel', () => {
   requestAnimationFrame(_initScroll);
 
   let _busy = false;
+  // 손가락으로 밀거나 글을 쓰는 중에도 scrollY가 0이 될 수 있어, 그때는 상태바 탭으로 보지 않는다
+  let _touching = false, _touchEndAt = 0;
+  const _endTouch = function (e) { _touching = e.touches.length > 0; _touchEndAt = Date.now(); };
+  document.addEventListener('touchstart', function () { _touching = true; }, { passive: true, capture: true });
+  document.addEventListener('touchend', _endTouch, { passive: true, capture: true });
+  document.addEventListener('touchcancel', _endTouch, { passive: true, capture: true });
   window.addEventListener('scroll', function () {
     if (_busy || window.scrollY >= 1) return;
-    // scrollY가 0이 됐다 = status bar 탭
+    const typing = !!document.activeElement?.matches('input, textarea');
+    // scrollY가 0이 됐고, 손을 대고 있지 않다 = status bar 탭
     const active = activeScreenEl();
-    if (active) active.scrollTo({ top: 0, behavior: 'smooth' });
+    if (active && !typing && !_touching && Date.now() - _touchEndAt > 600) active.scrollTo({ top: 0, behavior: 'smooth' });
     _busy = true;
     requestAnimationFrame(function () {
       window.scrollTo(0, 1);          // 1px로 복원
@@ -3354,7 +3361,7 @@ async function loadCommentsData(itemId, force = false) {
     commentsLoading.delete(itemId);
     console.error('댓글 로드 실패:', e);
     const list = document.getElementById('_dcl');
-    if (!showNow && curId === itemId && list) list.innerHTML = '<p style="font-size:13px;color:var(--text3);font-weight:700;">댓글을 불러오지 못했어요</p>';
+    if (!showNow && curId === itemId && list) list._html = '', list.innerHTML = '<p style="font-size:13px;color:var(--text3);font-weight:700;">댓글을 불러오지 못했어요</p>';
     return showNow || [];
   }).finally(() => {
     commentPromises.delete(itemId);
@@ -3376,9 +3383,13 @@ function renderComments(itemId, cmts) {
   }
   const list = document.getElementById('_dcl');
   if (!list) return;
-  list.innerHTML = roots.length
+  const html = roots.length
     ? roots.map(c => cmtHTML(c, replies.filter(r => r.parent_id === c.id))).join('')
     : '<p style="font-size:13px;color:var(--text3);font-weight:700;">첫 댓글을 남겨보세요!</p>';
+  // 내용이 같으면 다시 그리지 않는다 (스크롤 끊김 방지). 수정창이 열려 있으면 '취소'를 위해 다시 그린다.
+  if (list._html === html && !list.querySelector('[id^="edit-inp-"]')) return;
+  list._html = html;
+  list.innerHTML = html;
 }
 
 function cmtHTML(c, reps) {
