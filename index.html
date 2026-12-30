@@ -464,6 +464,9 @@ const NOTI_KEY_PREFIX = 'gurogu_notifications_';
 const NOTI_SEEN_PREFIX = 'gurogu_engagement_seen_';
 const NOTI_DELETED_PREFIX = 'gurogu_deleted_noti_keys_';
 const MY_CMT_IDS_KEY = 'gurogu_my_cmt_ids'; // 내 댓글 ID 캐시 (Egress 절감용)
+const MY_ITEM_IDS_KEY = 'gurogu_my_item_ids';     // 닉네임 변경 전에 올린 상품
+const MY_REVIEW_IDS_KEY = 'gurogu_my_review_ids'; // 닉네임 변경 전에 쓴 후기
+const commentPhotoCache = new Map();             // 댓글 id → 작성자 사진 (다시 내려받지 않기)
 const hydratingPhotoIds = new Set();
 const hydratedPhotoIds = new Set();
 const photoHydrationPromises = new Map();
@@ -477,8 +480,8 @@ let userKey = localStorage.getItem('gurogu_userkey') || (() => {
 
 /* ── 유틸 ── */
 function av(p, n, s) {
-  if (p) return `<img src="${p}" style="width:${s}px;height:${s}px;border-radius:50%;object-fit:cover;">`;
-  return `<span style="font-size:${Math.round(s * .38)}px;font-weight:800;">${(n || '?')[0]}</span>`;
+  if (p) return `<img src="${esc(p)}" style="width:${s}px;height:${s}px;border-radius:50%;object-fit:cover;">`;
+  return `<span style="font-size:${Math.round(s * .38)}px;font-weight:800;">${esc((n || '?')[0])}</span>`;
 }
 function logoImg() {
   return '<span class="logo-mark"><img class="logo-img" src="gurogu-market-logo.png"></span>';
@@ -592,7 +595,7 @@ function itemMedia(v, category) {
   if (urls.length) return fallbackImgHtml(urls, '상품 사진', category);
   const fallback = plainEmoji(v);
   return fallback
-    ? `<span aria-label="상품 사진 없음">${fallback}</span>`
+    ? `<span aria-label="상품 사진 없음">${esc(fallback)}</span>`
     : '<div class="photo-loading" aria-label="사진 불러오는 중"></div>';
 }
 function uniquePhotoRefs(refs) {
@@ -636,7 +639,7 @@ function itemGallery(v, category) {
     return thumbs.map((p, idx) => `<div class="det-img det-img-pending" onclick="openDetailPhoto(${idx})">${fallbackImgHtml([p], '상품 사진', category, 'eager')}</div>`).join('');
   }
   if (!photos.length) {
-    const fallback = plainEmoji(v) || '<i class="ti ti-photo" aria-hidden="true"></i>';
+    const fallback = esc(plainEmoji(v)) || '<i class="ti ti-photo" aria-hidden="true"></i>';
     return `<div class="det-img" style="background:${bgM[category] || '#F1EFE8'};cursor:default;">${fallback}</div>`;
   }
   return photos.map((p, idx) => `<div class="det-img" onclick="openDetailPhoto(${idx})">${fallbackImgHtml([p], '상품 사진', category, 'eager')}</div>`).join('');
@@ -1060,6 +1063,39 @@ function saveSeenEngagement(seen) {
   catch (e) { console.warn('알림 기준 저장 실패', e); }
 }
 
+/* ── 내가 쓴 글 ID: 닉네임을 바꿔도 수정·삭제할 수 있도록 ── */
+function loadIdSet(key) {
+  try { return new Set(JSON.parse(localStorage.getItem(key) || '[]')); }
+  catch { return new Set(); }
+}
+function addIds(key, ids) {
+  const set = loadIdSet(key);
+  ids.filter(Boolean).forEach(id => set.add(id));
+  try { localStorage.setItem(key, JSON.stringify([...set])); } catch {}
+}
+function isMyItem(i) {
+  return !!i && ((!!myN && i.seller_name === myN) || loadIdSet(MY_ITEM_IDS_KEY).has(i.id));
+}
+function isMyReview(r) {
+  return (!!myN && r.reviewer_name === myN) || loadIdSet(MY_REVIEW_IDS_KEY).has(r.id);
+}
+function isMyComment(c) {
+  return (!!myN && c.author_name === myN) || loadMyCmtIds().includes(c.id);
+}
+// 닉네임을 바꾸기 직전에, 지금 닉네임으로 쓴 글을 기억해 둔다
+async function rememberMyPosts(name) {
+  const [items, cmts, rvs] = await Promise.all([
+    sb.from('items').select('id').eq('seller_name', name),
+    sb.from('comments').select('id').eq('author_name', name),
+    sb.from('reviews').select('id').eq('reviewer_name', name),
+  ]);
+  const error = items.error || cmts.error || rvs.error;
+  if (error) throw error;
+  addIds(MY_ITEM_IDS_KEY, items.data.map(r => r.id));
+  addIds(MY_CMT_IDS_KEY, cmts.data.map(r => r.id));
+  addIds(MY_REVIEW_IDS_KEY, rvs.data.map(r => r.id));
+}
+
 /* ── 내 댓글 ID 캐시 (답글 알림용 Egress 절감) ── */
 function loadMyCmtIds() {
   try { return JSON.parse(localStorage.getItem(MY_CMT_IDS_KEY) || '[]'); }
@@ -1078,7 +1114,7 @@ async function syncMyCmtIds() {
   if (!myN) return;
   try {
     const { data } = await sb.from('comments').select('id').eq('author_name', myN).limit(2000);
-    if (data) saveMyCmtIds(data.map(c => c.id));
+    if (data) addIds(MY_CMT_IDS_KEY, data.map(c => c.id)); // 옛 닉네임으로 쓴 댓글 ID는 남겨둔다
   } catch (e) { console.warn('내 댓글 ID 동기화 실패', e); }
 }
 function unreadNotificationCount() {
@@ -1117,7 +1153,14 @@ async function pollNotifications(silent = true) {
     .limit(200);
   if (itemError) { console.warn('알림 상품 조회 실패', itemError); return; }
 
-  const owned = (myItems || []).filter(i => i.description !== DELETED_MARK);
+  let allMine = myItems || [];
+  const keptIds = [...loadIdSet(MY_ITEM_IDS_KEY)].filter(id => !allMine.some(i => i.id === id)).slice(-100);
+  if (keptIds.length) {
+    const { data: older, error: olderError } = await sb.from('items').select('id,title,description').in('id', keptIds);
+    if (olderError) { console.warn('알림 상품 조회 실패', olderError); return; }
+    allMine = [...allMine, ...(older || [])];
+  }
+  const owned = allMine.filter(i => i.description !== DELETED_MARK);
   const ids = owned.map(i => i.id);
   const nextSeen = {};
   if (!ids.length) {
@@ -1127,8 +1170,8 @@ async function pollNotifications(silent = true) {
   }
 
   const [likesRes, commentsRes] = await Promise.all([
-    sb.from('likes').select('item_id').in('item_id', ids),
-    sb.from('comments').select('id,item_id,author_name,content,created_at').in('item_id', ids),
+    selectAll(() => sb.from('likes').select('item_id').in('item_id', ids)),
+    selectAll(() => sb.from('comments').select('id,item_id,author_name,content,created_at').in('item_id', ids)),
   ]);
   if (likesRes.error) console.warn('알림 좋아요 조회 실패', likesRes.error);
   if (commentsRes.error) console.warn('알림 댓글 조회 실패', commentsRes.error);
@@ -1169,7 +1212,7 @@ async function pollNotifications(silent = true) {
     : replyComments.map(c => c.id);
   ids.forEach(id => {
     const itemComments = commentsByItem.get(id) || [];
-    const visibleComments = itemComments.filter(c => c.author_name !== myN);
+    const visibleComments = itemComments.filter(c => !isMyComment(c));
     // 댓글 쿼리 실패 시 이전 기준 유지 (실패로 인한 재알림 방지)
     const commentIds = commentsRes.error
       ? ((prevSeen && prevSeen[id] && prevSeen[id].comments) || [])
@@ -1425,15 +1468,38 @@ async function uploadItemImages(photos, thumbs) {
 
   return { photoUrls, thumbnailUrl };
 }
+// 업로드에 실패해도 작게 줄인 사진을 쓰므로 DB가 크게 늘지 않는다
+async function uploadProfilePhoto(small) {
+  try { return await uploadImageDataUrl(small, 'thumbs'); }
+  catch (e) { console.warn('프로필 사진 업로드 실패', e); return small; }
+}
+// 예전에 원본 크기로 저장해 둔 내 프로필 사진을 한 번 줄여 올린다
+async function migrateMyPhoto() {
+  const old = myP;
+  if (!isImg(old)) return;
+  const small = await makeThumbFromDataUrl(old, 240, .8);
+  const url = await uploadProfilePhoto(small);
+  if (myP !== old) return; // 그 사이 사진을 바꿨으면 그대로 둔다
+  myP = url;
+  try { saveProfile(); } catch (e) { console.warn(e); }
+}
+async function pickProfilePhoto(file) {
+  const small = await readItemImage(file, 240, .8);
+  return uploadProfilePhoto(small);
+}
 document.getElementById('f-init').addEventListener('change', async e => {
   const f = e.target.files[0]; if (!f) return;
-  myP = await readFile(f);
+  myP = await pickProfilePhoto(f);
   saveProfile();
-  renderNick();
+  const typed = document.getElementById('_ni')?.value || '';
+  if (screenHistory[screenHistory.length - 1] === 's-nick') {
+    renderNick();
+    document.getElementById('_ni').value = typed;
+  }
 });
 document.getElementById('f-edit').addEventListener('change', async e => {
   const f = e.target.files[0]; if (!f) return;
-  myP = await readFile(f);
+  myP = await pickProfilePhoto(f);
   saveProfile();
   renderMy(); toast('프로필 사진을 변경했어요 📸');
 });
@@ -1490,51 +1556,36 @@ function _processItems(data) {
 }
 
 async function fetchItems(force = false) {
-  // force=true 이면 Worker 캐시를 건너뛰고 DB에서 직접 가져옴
-  // 경로 1: Cloudflare Worker (캐시 우선, 빠름) — 강제 새로고침 시 스킵
-  const workerPromise = force ? Promise.resolve(null) : (async () => {
+  // 1순위: Cloudflare Worker (캐시, 빠름) — 강제 새로고침 때는 건너뜀
+  // 2순위: DB 직접 조회 — Worker가 실패하거나 1.5초 넘게 걸릴 때만 시작
+  const fromDb = async () => {
+    const res = await restRows(`items?select=${encodeURIComponent(ITEM_LIST_COLS)}&limit=200&order=created_at.desc`, 8000);
+    if (!res.error && res.data && res.data.length > 0) return _processItems(res.data);
+    if (res.error) console.warn('DB 조회 실패:', res.error.message || res.error);
+    return null;
+  };
+  if (force) return fromDb();
+
+  const fromWorker = (async () => {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 3500);
     try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 3500);
       const res = await fetch(`${WORKER_URL}/items`, { signal: ctrl.signal });
-      clearTimeout(t);
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data) && data.length > 0) return _processItems(data);
       }
     } catch (e) { console.warn('Worker 실패:', e.message); }
+    finally { clearTimeout(t); }
     return null;
   })();
 
-  // 경로 2: Supabase JS 클라이언트
-  const sbPromise = (async () => {
-    try {
-      const query = sb.from('items')
-        .select(ITEM_LIST_COLS)
-        .order('created_at', { ascending: false })
-        .limit(200);
-      const { data, error } = await Promise.race([
-        query,
-        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), force ? 8000 : 4500)),
-      ]);
-      if (!error && data && data.length > 0) return _processItems(data);
-      if (error) console.warn('Supabase JS 실패:', error.message);
-    } catch (e) { console.warn('Supabase JS 예외:', e.message); }
-    return null;
-  })();
+  const early = await withTimeout(fromWorker, 1500, 'slow');
+  if (early === null) return fromDb();
+  if (early !== 'slow') return early;
 
-  // 경로 3: Supabase REST API 직접 호출
-  const restPromise = (async () => {
-    try {
-      const res = await restRows(`items?select=${encodeURIComponent(ITEM_LIST_COLS)}&limit=200&order=created_at.desc`, force ? 8000 : 4500);
-      if (!res.error && res.data && res.data.length > 0) return _processItems(res.data);
-      if (res.error) console.warn('REST 실패:', JSON.stringify(res.error));
-    } catch (e) { console.warn('REST 예외:', e.message); }
-    return null;
-  })();
-
-  const toResult = p => p.then(v => v !== null ? v : Promise.reject('no data'));
-  return Promise.any([toResult(workerPromise), toResult(sbPromise), toResult(restPromise)]).catch(() => null);
+  const toResult = p => p.then(v => v !== null ? v : Promise.reject(new Error('no data')));
+  return Promise.any([toResult(fromWorker), toResult(fromDb())]).catch(() => null);
 }
 
 function withTimeout(promise, ms, fallback = null) {
@@ -1560,14 +1611,28 @@ function mergeFetchedItems(freshItems) {
       commentCount: old.commentCount || i.commentCount || 0,
     };
   });
-  // Worker 캐시가 오래돼서 freshItems에 없는 로컬 신규 상품도 유지
+  // Worker 캐시가 오래됐을 수 있으니 최근 30분 안에 올라온 상품만 유지
+  // (그보다 오래됐는데 서버 목록에 없으면 삭제된 상품)
+  const recentAfter = Date.now() - 30 * 60 * 1000;
   const extras = cachedItems.filter(i =>
     !freshIdSet.has(i.id) &&
+    new Date(i.created_at || 0).getTime() > recentAfter &&
     i.description !== DELETED_MARK &&
     i.title !== '삭제된 상품'
   );
   if (!extras.length) return merged;
   return [...merged, ...extras].sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+}
+
+// Supabase는 한 번에 최대 1,000행만 주므로 나눠서 모두 읽는다
+async function selectAll(makeQuery) {
+  const rows = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await makeQuery().order('id').range(from, from + 999);
+    if (error) return { data: null, error };
+    rows.push(...data);
+    if (data.length < 1000) return { data: rows, error: null };
+  }
 }
 
 async function fetchItemCounts(items) {
@@ -1576,8 +1641,8 @@ async function fetchItemCounts(items) {
   if (!ids.length) return empty;
 
   const [likesRes, commentsRes] = await Promise.all([
-    sb.from('likes').select('item_id').in('item_id', ids),
-    sb.from('comments').select('item_id').in('item_id', ids),
+    selectAll(() => sb.from('likes').select('item_id').in('item_id', ids)),
+    selectAll(() => sb.from('comments').select('item_id').in('item_id', ids)),
   ]);
   if (likesRes.error || commentsRes.error) {
     console.error(likesRes.error || commentsRes.error);
@@ -1714,12 +1779,11 @@ async function hydrateItemPhotos(id, q) {
     let nextEmoji = itemRecordPayload(data) || data.emoji || emM[data.category || existing?.category || '기타'] || '📦';
     const photos = itemPhotoList(nextEmoji);
     let thumbs = itemThumbList(nextEmoji);
-    if (photos.length && (!thumbs.length || thumbs[0] === photos[0] || thumbs[0].length > 140000 || thumbs.length < photos.length)) {
+    // 작은 사진은 글자 형태(data:) 사진만 화면에서 만든다.
+    // 주소 형태 사진은 브라우저가 다시 그리기를 막아 멈추고, DB에 되써넣으면 용량이 늘어난다.
+    if (photos.length && photos.every(isImg) && (!thumbs.length || thumbs[0] === photos[0] || thumbs[0].length > 140000 || thumbs.length < photos.length)) {
       thumbs = await Promise.all(photos.map(p => makeThumbFromDataUrl(p)));
       nextEmoji = itemPayload(photos, data.category || existing?.category || '기타', thumbs);
-      sb.from('items').update({ emoji: nextEmoji }).eq('id', id).then(({ error }) => {
-        if (error) console.warn('썸네일 저장 실패', error);
-      });
     }
     if (thumbs[0]) rememberItemThumbs(id, thumbs);
     hydratedPhotoIds.add(id);
@@ -1749,11 +1813,18 @@ async function hydrateItemPhotos(id, q) {
 async function fetchComments(itemId) {
   const { data, error } = await sb
     .from('comments')
-    .select('id,item_id,parent_id,author_name,author_photo,content,created_at')
+    .select('id,item_id,parent_id,author_name,content,created_at')
     .eq('item_id', itemId)
     .order('created_at', { ascending: true });
-  if (error) { console.error(error); return []; }
-  return data || [];
+  if (error) throw error; // 실패를 '댓글 없음'으로 저장하지 않는다
+  const rows = data || [];
+  const need = rows.filter(c => !commentPhotoCache.has(c.id)).map(c => c.id);
+  if (need.length) {
+    const { data: photos, error: photoError } = await sb.from('comments').select('id,author_photo').in('id', need);
+    if (photoError) console.warn('댓글 사진 조회 실패', photoError);
+    (photos || []).forEach(p => commentPhotoCache.set(p.id, p.author_photo || ''));
+  }
+  return rows.map(c => ({ ...c, author_photo: commentPhotoCache.get(c.id) || '' }));
 }
 
 async function insertItem({ title, price, category, emoji, description, photoUrls = [], thumbnailUrl = '', fcfs = false }) {
@@ -1799,7 +1870,8 @@ async function updateItem(id, { title, price, category, emoji, description, phot
 }
 
 async function updateSoldStatus(id, sold) {
-  await sb.from('items').update({ sold }).eq('id', id);
+  const { error } = await sb.from('items').update({ sold }).eq('id', id);
+  if (error) throw error;
 }
 
 async function deleteItem(id) {
@@ -1880,14 +1952,15 @@ async function hydrateMainMeta(q) {
 }
 
 async function insertComment(itemId, content, parentId = null) {
-  const { data: newCmt } = await sb.from('comments').insert({
+  const { data: newCmt, error } = await sb.from('comments').insert({
     item_id: itemId, parent_id: parentId,
     author_name: myN, author_photo: myP, content,
   }).select('id').single();
+  if (error) throw error;
   if (newCmt?.id) addMyCmtId(newCmt.id);
   // 푸시 알림
   const _itTitle = curItem?.title || '상품';
-  if (!parentId && curItem?.seller_name && curItem.seller_name !== myN) {
+  if (!parentId && curItem?.seller_name && !isMyItem(curItem)) {
     sendPushToUser(curItem.seller_name, `'${_itTitle}' 댓글`, `${myN}: ${content.slice(0, 60)}`, itemId);
   }
   if (parentId) {
@@ -1901,11 +1974,13 @@ async function insertComment(itemId, content, parentId = null) {
 }
 
 async function updateComment(id, content) {
-  await sb.from('comments').update({ content }).eq('id', id);
+  const { error } = await sb.from('comments').update({ content }).eq('id', id);
+  if (error) throw error;
 }
 
 async function deleteComment(id) {
-  await sb.from('comments').delete().eq('id', id);
+  const { error } = await sb.from('comments').delete().eq('id', id);
+  if (error) throw error;
 }
 
 /* ════════════════════════════════
@@ -1923,7 +1998,7 @@ function renderNick() {
     <p>닉네임과 프로필 사진을 설정해 주세요</p>
     <div class="av-pick">
       <div class="av-circle" onclick="document.getElementById('f-init').click()">
-        ${myP ? `<img src="${myP}" style="width:66px;height:66px;object-fit:cover;">` : `<i class="ti ti-camera" style="font-size:22px;color:#AFA9EC;" aria-hidden="true"></i>`}
+        ${myP ? `<img src="${esc(myP)}" style="width:66px;height:66px;object-fit:cover;">` : `<i class="ti ti-camera" style="font-size:22px;color:#AFA9EC;" aria-hidden="true"></i>`}
       </div>
       <span class="av-hint">사진 추가 (선택)</span>
     </div>
@@ -1996,7 +2071,7 @@ async function renderMain(q, force = false) {
     <div class="hdr-r">
       <div class="pill" onclick="renderMy();goTo('s-my')">
         <div class="pill-av">${av(myP, myN, 22)}</div>
-        <span>${myN}</span>
+        <span>${esc(myN)}</span>
       </div>
       <button class="hbtn" onclick="renderNotifications();goTo('s-noti')" aria-label="알림"><i class="ti ti-bell" aria-hidden="true"></i><span class="noti-badge" id="_noti-badge"></span></button>
       <div class="hbtn hbtn-pink" onclick="renderSell();goTo('s-sell')">+ 팔기</div>
@@ -2006,7 +2081,7 @@ async function renderMain(q, force = false) {
     <p>안 쓰는 물건에게 새 주인을 찾아주세요!</p>
     <p>뜻밖의 득템이 기다리는 구로구마켓 👀</p>
     <div class="search-row">
-      <input type="text" id="_sq" placeholder="어떤 물건을 찾고 계세요?" value="${q}" oninput="renderMainList(this.value)">
+      <input type="text" id="_sq" placeholder="어떤 물건을 찾고 계세요?" value="${esc(q)}" oninput="renderMainList(this.value)">
       <button onclick="renderMainList(document.getElementById('_sq').value)">검색</button>
     </div>
   </div>
@@ -2138,7 +2213,7 @@ function renderMainList(q, shouldPrefetch = true) {
     else if (statF === '판매중') emptyMsg = '판매 중인 상품이 없어요';
     else if (statF === '판매완료') emptyMsg = '판매 완료된 상품이 없어요';
     else emptyMsg = '상품이 없어요';
-    grid.innerHTML = `<div class="empty-state">${emptyMsg}</div>`;
+    grid.innerHTML = `<div class="empty-state">${esc(emptyMsg)}</div>`;
   }
   if (shouldPrefetch) prefetchSoon(q);
 }
@@ -2175,7 +2250,7 @@ function cardH(i, liked) {
   const thumbs = itemThumbList(i.emoji);
   const photoCount = photos.length || thumbs.length;
   const multiBadge = photoCount > 1 ? `<div class="photo-multi-badge">🖼 ${photoCount}</div>` : '';
-  const isOwn = i.seller_name === myN;
+  const isOwn = isMyItem(i);
   const badges = [];
   if (i.sold)         badges.push('<span class="sold-badge">판매완료</span>');
   else if (i.reserved) badges.push('<span class="resv-badge">예약중</span>');
@@ -2366,7 +2441,7 @@ function _buildReviewFeedHtml({ reviews, likeMap, myLikedSet, cmtMap, titleToSel
 /* ── SNS 카드 HTML (2열) ── */
 function reviewCardH(r, likeCount, iLiked, cmtCount, sellerName) {
   const photos = (r.photo_urls && r.photo_urls.length) ? r.photo_urls : (r.photo_url ? [r.photo_url] : []);
-  const ismine = r.reviewer_name === myN;
+  const ismine = isMyReview(r);
   const escapedPhotos = photos.map(p => esc(p));
   const photosJsonStr = escapedPhotos.map(p => `'${p}'`).join(',');
   const cleanPhotos = uniquePhotoRefs(photos);
@@ -2534,10 +2609,10 @@ async function openReviewDetail(reviewId) {
     const cleanPhotos = uniquePhotoRefs(photos);
     const photosJson = JSON.stringify(cleanPhotos);
     if (cleanPhotos.length === 1) {
-      photoHtml = `<div class="rv-photo-slider"><div class="rv-photo-track"><div class="rv-photo-slide" onclick="openPhotoModal(${jsStr(cleanPhotos[0])},${esc(photosJson)},0)">${fallbackImgHtml(cleanPhotos, '후기 사진', '기타', 'eager')}</div></div></div>`;
+      photoHtml = `<div class="rv-photo-slider"><div class="rv-photo-track"><div class="rv-photo-slide" onclick="openPhotoModal(${esc(jsStr(cleanPhotos[0]))},${esc(photosJson)},0)">${fallbackImgHtml(cleanPhotos, '후기 사진', '기타', 'eager')}</div></div></div>`;
     } else {
       const slides = cleanPhotos.map((p, i) =>
-        `<div class="rv-photo-slide" onclick="openPhotoModal(${jsStr(p)},${esc(photosJson)},${i})">${fallbackImgHtml([p], `사진 ${i + 1}`, '기타', 'eager')}</div>`
+        `<div class="rv-photo-slide" onclick="openPhotoModal(${esc(jsStr(p))},${esc(photosJson)},${i})">${fallbackImgHtml([p], `사진 ${i + 1}`, '기타', 'eager')}</div>`
       ).join('');
       photoHtml = `<div class="rv-photo-slider" id="_rvPhotoSlider">
         <div class="rv-photo-track" id="_rvPhotoTrack" onscroll="updateRvDetPhotoCounter(this,${cleanPhotos.length})">${slides}</div>
@@ -2986,7 +3061,7 @@ function renderRvPhotoPreviews() {
   zone.onclick = null;
   zone.innerHTML = all.map(p => `
     <div class="photo-preview">
-      <img src="${p.src}" alt="사진">
+      <img src="${esc(p.src)}" alt="사진">
       <button class="photo-del" onclick="removeRvPhoto('${p.type}',${p.idx})" type="button">✕</button>
     </div>`).join('') +
     `<div class="photo-add" onclick="document.getElementById('_rvFile').click()">
@@ -3094,7 +3169,7 @@ async function openDet(id) {
   _gomindLoaded = false;
   _gomindHasNameCol = false;
 
-  const own = curItem?.seller_name === myN;
+  const own = isMyItem(curItem);
   // 고민돼요 fetch를 상품 데이터 fetch와 병렬로 시작
   const gomindPromise = own ? Promise.resolve() : _fetchGomindRows(id);
 
@@ -3153,7 +3228,7 @@ function renderDetLoading(it) {
   document.getElementById('s-det').innerHTML = `
   <div class="sub-hdr">
     <div class="back-btn" onclick="goBack()"><i class="ti ti-arrow-left" aria-hidden="true" style="font-size:16px;"></i></div>
-    <span class="sub-title">${it.category || '상품'}</span>
+    <span class="sub-title">${esc(it.category || '상품')}</span>
   </div>
   <div class="det-gallery-wrap"><div class="det-gallery"><div class="det-img" style="background:${bgM[it.category] || '#F1EFE8'}"><div class="loading"><div class="spin"></div> 사진 불러오는 중...</div></div></div></div>
   <div class="det-content">
@@ -3169,20 +3244,23 @@ function renderDetLoading(it) {
       <div class="cmt-list" id="_dcl"><div class="loading"><div class="spin"></div></div></div>
     </div>
   </div>`;
+  document.getElementById('_dci').dataset.item = String(it.id);
 }
 
 function renderDet() {
   const it = curItem;
   const p = it.seller_name === myN ? myP : (it.seller_photo || '');
-  const own = it.seller_name === myN;
+  const own = isMyItem(it);
   const liked = likedItemIds.has(it.id);
   const oldGallery = document.querySelector('#s-det .det-gallery');
   const oldGalleryScroll = oldGallery ? oldGallery.scrollLeft : 0;
+  const oldInput = document.querySelector('#s-det #_dci');
+  const draft = oldInput && oldInput.dataset.item === String(it.id) ? oldInput.value : '';
 
   document.getElementById('s-det').innerHTML = `
   <div class="sub-hdr">
     <div class="back-btn" onclick="goBack()"><i class="ti ti-arrow-left" aria-hidden="true" style="font-size:16px;"></i></div>
-    <span class="sub-title">${it.category} ${plainEmoji(it.emoji)}</span>
+    <span class="sub-title">${esc(it.category)} ${esc(plainEmoji(it.emoji))}</span>
     ${!own ? `<div class="sub-right"><div class="hbtn${liked ? ' hbtn-pink' : ''}" id="_wbtn" onclick="doWishDet('${it.id}')">${liked ? '❤️' : '🤍'}</div></div>` : ''}
   </div>
   <div class="det-gallery-wrap"><div class="det-gallery" onscroll="updateDetCounter(this)">${itemGallery(it.emoji, it.category)}</div>${detGalleryCounter(it.emoji)}</div>
@@ -3196,13 +3274,13 @@ function renderDet() {
     <div class="det-desc">${esc(it.description || '')}</div>
     <div class="det-seller">
       <div class="det-sav">${av(p, it.seller_name, 28)}</div>
-      <div class="det-sname">${it.seller_name} 님</div>
+      <div class="det-sname">${esc(it.seller_name)} 님</div>
       <div class="det-time">${relTime(it.created_at)}</div>
     </div>
     ${own ? `<div class="own-actions">
       <button class="sold-tog${it.sold ? ' on' : ''}" id="_stog" onclick="doToggleSold()">판매 완료</button>
       <button class="resv-btn${it.reserved ? ' on' : ''}" id="_resvbtn" onclick="doToggleReserved()">예약중</button>
-      <button class="edit-item-btn" onclick="renderSell(curItem);goTo('s-sell')">수정</button>
+      <button class="edit-item-btn" onclick="startEditItem()">수정</button>
       <button class="del-item-btn" id="_delitem" onclick="doDeleteItem()">삭제</button>
     </div>` : (() => {
       // _gomindRows 로컬 캐시에서 직접 렌더 — async 없이 즉시 올바른 값 표시
@@ -3214,7 +3292,7 @@ function renderDet() {
         const ns = _gomindRows.map(r => r.user_name).filter(Boolean);
         if (!ns.length) return '';
         const show = ns.length > 5 ? ns.slice(0,5).join(', ') + ` 외 ${ns.length-5}명` : ns.join(', ');
-        return `${show}님이 고민 중이에요`;
+        return `${esc(show)}님이 고민 중이에요`;
       })();
       return `<div class="det-reactions" id="_detReactions">
         ${it.fcfs ? `<div class="det-fcfs-tag">⚡ 선착순 판매</div>` : ''}
@@ -3231,6 +3309,10 @@ function renderDet() {
       <div class="cmt-list" id="_dcl"><div class="loading"><div class="spin"></div></div></div>
     </div>
   </div>`;
+
+  const newInput = document.getElementById('_dci');
+  newInput.dataset.item = String(it.id);
+  newInput.value = draft;
 
   requestAnimationFrame(() => {
     const nextGallery = document.querySelector('#s-det .det-gallery');
@@ -3253,6 +3335,7 @@ async function loadCommentsData(itemId, force = false) {
   const inMemory = commentCache.get(itemId);
   const showNow = inMemory || (!force ? getCachedComments(itemId) : null);
   if (showNow) {
+    showNow.forEach(c => { if (c.author_photo) commentPhotoCache.set(c.id, c.author_photo); });
     if (!inMemory) commentCache.set(itemId, showNow);
     renderComments(itemId, showNow);
   }
@@ -3270,6 +3353,8 @@ async function loadCommentsData(itemId, force = false) {
   }).catch(e => {
     commentsLoading.delete(itemId);
     console.error('댓글 로드 실패:', e);
+    const list = document.getElementById('_dcl');
+    if (!showNow && curId === itemId && list) list.innerHTML = '<p style="font-size:13px;color:var(--text3);font-weight:700;">댓글을 불러오지 못했어요</p>';
     return showNow || [];
   }).finally(() => {
     commentPromises.delete(itemId);
@@ -3297,7 +3382,7 @@ function renderComments(itemId, cmts) {
 }
 
 function cmtHTML(c, reps) {
-  const isMine = c.author_name === myN;
+  const isMine = isMyComment(c);
   const isSeller = curItem && c.author_name === curItem.seller_name;
   commentTextMap.set(c.id, c.content || '');
   return `<div class="cmt-item" id="cmt-${c.id}" data-author="${esc(c.author_name)}">
@@ -3322,7 +3407,7 @@ function cmtHTML(c, reps) {
 }
 
 function repHTML(r) {
-  const isMine = r.author_name === myN;
+  const isMine = isMyComment(r);
   const isSeller = curItem && r.author_name === curItem.seller_name;
   commentTextMap.set(r.id, r.content || '');
   return `<div class="rep-item" id="cmt-${r.id}">
@@ -3373,6 +3458,10 @@ async function doAddCmt() {
     commentCache.delete(curId);
     forgetCachedComments(curId);
     await loadComments(curId, true);
+  } catch (e) {
+    console.error('댓글 등록 실패', e);
+    inp.value = v; // 입력한 내용 되돌리기
+    toast('댓글 등록에 실패했어요. 다시 시도해 주세요');
   } finally {
     _dciPending = false;
   }
@@ -3381,7 +3470,15 @@ async function doAddCmt() {
 async function doAddRep(parentId) {
   const inp = document.getElementById('ri-' + parentId);
   const v = inp?.value.trim(); if (!v) return;
-  await insertComment(curId, v, parentId);
+  inp.value = '';
+  try {
+    await insertComment(curId, v, parentId);
+  } catch (e) {
+    console.error('답글 등록 실패', e);
+    inp.value = v;
+    toast('답글 등록에 실패했어요. 다시 시도해 주세요');
+    return;
+  }
   commentCache.delete(curId);
   forgetCachedComments(curId);
   await loadComments(curId, true);
@@ -3390,7 +3487,8 @@ async function doAddRep(parentId) {
 async function doSaveCmt(id) {
   const inp = document.getElementById('edit-inp-' + id);
   const v = inp?.value.trim(); if (!v) return;
-  await updateComment(id, v);
+  try { await updateComment(id, v); }
+  catch (e) { console.error(e); toast('수정에 실패했어요'); return; }
   toast('댓글을 수정했어요');
   commentCache.delete(curId);
   forgetCachedComments(curId);
@@ -3399,7 +3497,8 @@ async function doSaveCmt(id) {
 
 async function doDelCmt(id) {
   if (!confirm('댓글을 삭제할까요?')) return;
-  await deleteComment(id);
+  try { await deleteComment(id); }
+  catch (e) { console.error(e); toast('삭제에 실패했어요'); return; }
   toast('댓글을 삭제했어요');
   commentCache.delete(curId);
   forgetCachedComments(curId);
@@ -3408,7 +3507,13 @@ async function doDelCmt(id) {
 
 async function doToggleSold() {
   curItem.sold = !curItem.sold;
-  await updateSoldStatus(curId, curItem.sold);
+  try { await updateSoldStatus(curId, curItem.sold); }
+  catch (e) {
+    console.error(e);
+    curItem.sold = !curItem.sold;
+    toast('변경에 실패했어요');
+    return;
+  }
   cachedItems = cachedItems.map(i => i.id === curId ? { ...i, sold: curItem.sold } : i);
   const btn = document.getElementById('_stog');
   if (btn) btn.classList.toggle('on', curItem.sold);
@@ -3544,7 +3649,7 @@ async function doToggleGomind() {
 
 async function doDeleteItem() {
   if (!curId || !curItem) return;
-  if (curItem.seller_name !== myN) {
+  if (!isMyItem(curItem)) {
     toast('내 상품만 삭제할 수 있어요');
     return;
   }
@@ -3661,7 +3766,7 @@ async function renderMy() {
     likedItemIds = await fetchLikedItemIds(allItems);
     likedItemIdsReady = true;
   }
-  const mine = allItems.filter(i => i.seller_name === myN);
+  const mine = allItems.filter(isMyItem);
 
   let tabList = myTab === 'selling' ? mine.filter(i => !i.sold)
     : myTab === 'sold' ? mine.filter(i => i.sold)
@@ -3683,7 +3788,7 @@ async function renderMy() {
       <div class="prof-av">${av(myP, myN, 52)}</div>
       <div class="prof-cam"><i class="ti ti-camera" aria-hidden="true" style="font-size:9px;"></i></div>
     </div>
-    <div class="prof-info"><h3>${myN}</h3><p>구로구마켓 회원</p></div>
+    <div class="prof-info"><h3>${esc(myN)}</h3><p>구로구마켓 회원</p></div>
     <button class="edit-nick-btn" onclick="document.getElementById('_enf').classList.toggle('open');document.getElementById('_nei').value=myN">수정</button>
   </div>
   <div class="edit-form" id="_enf">
@@ -3696,7 +3801,7 @@ async function renderMy() {
   <div class="stats">
     <div class="stat"><div class="stat-n">${mine.filter(i => !i.sold).length}</div><div class="stat-l">판매중</div></div>
     <div class="stat"><div class="stat-n">${mine.filter(i => i.sold).length}</div><div class="stat-l">판매완료</div></div>
-    <div class="stat"><div class="stat-n">-</div><div class="stat-l">찜한 상품</div></div>
+    <div class="stat"><div class="stat-n">${allItems.filter(i => likedItemIds.has(i.id)).length}</div><div class="stat-l">찜한 상품</div></div>
   </div>
   <div class="my-tabs">
     <div class="my-tab${myTab === 'selling' ? ' on' : ''}" onclick="myTab='selling';renderMy()">🏷️ 판매중</div>
@@ -3735,9 +3840,17 @@ function itemRowH(i) {
   </div>`;
 }
 
-function saveNick() {
-  const v = document.getElementById('_nei').value.trim(); if (!v) return;
+async function saveNick() {
+  const v = document.getElementById('_nei').value.trim(); if (!v || v === myN) return;
+  try {
+    if (myN) await rememberMyPosts(myN);
+  } catch (e) {
+    console.warn('내 글 확인 실패', e);
+    toast('지금은 닉네임을 바꿀 수 없어요. 잠시 후 다시 시도해 주세요');
+    return;
+  }
   myN = v; saveProfile(); startNotificationPolling(); renderMy(); toast('닉네임을 변경했어요');
+  _saveSubscription(); // 새 닉네임으로도 푸시 알림 등록
 }
 
 let notificationTimer;
@@ -3745,11 +3858,14 @@ let notificationTimer;
    댓글 자동 폴링 (상세화면 열려있는 동안)
 ════════════════════════════════ */
 let _cmtPollTimer = null;
+function isTypingComment() {
+  return [...document.querySelectorAll('#_dcl textarea')].some(t => t === document.activeElement || t.value.trim());
+}
 function _startCmtPoll(itemId) {
   clearInterval(_cmtPollTimer);
   _cmtPollTimer = setInterval(() => {
     if (curId === itemId && screenHistory[screenHistory.length - 1] === 's-det') {
-      loadComments(itemId, true); // 20초마다 서버에서 최신 댓글 가져오기
+      if (!document.hidden && !isTypingComment()) loadComments(itemId, true); // 20초마다 서버에서 최신 댓글 가져오기
     } else {
       clearInterval(_cmtPollTimer);
       _cmtPollTimer = null;
@@ -3868,8 +3984,9 @@ async function _saveSubscription() {
       });
     }
     const subJson = sub.toJSON();
-    // 이미 저장된 구독과 같으면 Supabase 저장 스킵
-    if (cachedEp === subJson.endpoint) {
+    // 같은 닉네임으로 이미 저장한 구독이면 Supabase 저장 스킵
+    const epKey = `${myN}|${subJson.endpoint}`;
+    if (cachedEp === epKey) {
       console.log('✅ Web Push 구독 유지 중');
       return;
     }
@@ -3881,7 +3998,7 @@ async function _saveSubscription() {
     }, { onConflict: 'user_name,endpoint' });
     if (error) console.warn('구독 저장 실패', error);
     else {
-      localStorage.setItem('_push_ep', subJson.endpoint);
+      localStorage.setItem('_push_ep', epKey);
       console.log('✅ Web Push 구독 저장 완료');
     }
   } catch (e) {
@@ -3904,7 +4021,8 @@ function startNotificationPolling() {
   clearInterval(notificationTimer);
   if (!myN) return;
   pollNotifications();
-  notificationTimer = setInterval(() => pollNotifications(), 30000);
+  // 화면을 보고 있을 때만, 1분마다
+  notificationTimer = setInterval(() => { if (!document.hidden) pollNotifications(); }, 60000);
 }
 
 /* ════════════════════════════════
@@ -3916,6 +4034,25 @@ function toggleNanoom(checked) {
   priceInput.style.display = checked ? 'none' : '';
   if (checked) priceInput.value = '0';
   else if (priceInput.value === '0') priceInput.value = '';
+}
+
+// 수정 화면은 서버에서 사진까지 확실히 받아온 뒤에만 연다
+async function startEditItem() {
+  const id = curId; if (!id) return;
+  const btn = document.querySelector('#s-det .edit-item-btn');
+  if (btn) btn.disabled = true;
+  const { data, error } = await sb.from('items').select('*').eq('id', id).single();
+  if (btn) btn.disabled = false;
+  if (curId !== id || screenHistory[screenHistory.length - 1] !== 's-det') return;
+  if (error || !data) { toast('상품 정보를 불러오지 못했어요. 다시 시도해 주세요'); return; }
+  curItem = {
+    ...curItem, ...data,
+    emoji: itemRecordPayload(data) || data.emoji,
+    likeCount: curItem?.likeCount || 0,
+    commentCount: curItem?.commentCount || 0,
+  };
+  renderSell(curItem);
+  goTo('s-sell');
 }
 
 function renderSell(item = null) {
@@ -3956,7 +4093,7 @@ function renderItemPhotoZone() {
   z.className = 'img-zone' + (itemPhotos.length ? ' has-img' : '');
   z.innerHTML = itemPhotos.length
     ? itemPhotos.map((p, idx) => `<div class="photo-preview">
-        <img src="${p}" alt="상품 사진 ${idx + 1}">
+        <img src="${esc(p)}" alt="상품 사진 ${idx + 1}">
         <button class="photo-del" onclick="event.stopPropagation();removeItemPhoto(${idx})" aria-label="사진 삭제"><i class="ti ti-x" aria-hidden="true" style="font-size:15px;"></i></button>
       </div>`).join('') + `<div class="photo-add" onclick="event.stopPropagation();document.getElementById('f-item').click()"><i class="ti ti-plus" aria-hidden="true" style="font-size:20px;"></i><span>추가</span></div>`
     : `<i class="ti ti-camera" aria-hidden="true" style="font-size:20px;"></i> 사진을 올려주세요`;
@@ -4116,6 +4253,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && myN) {
     const away = Date.now() - _lastVisibleAt;
     if (away < 5000) return; // 5초 미만 이탈은 무시
+    pollNotifications();
     const screen = screenHistory[screenHistory.length - 1];
     if (screen === 's-det' && curId) {
       // 상세화면: 댓글 강제 갱신
@@ -4140,6 +4278,7 @@ if (myN) {
   renderMain();
   startNotificationPolling();
   syncMyCmtIds(); // 내 댓글 ID 캐시 동기화 (Egress 절감)
+  migrateMyPhoto();
   // 푸시 알림 탭으로 열린 경우 → 해당 상품/후기로 이동
   const _notiParam = new URLSearchParams(location.search).get('noti');
   if (_notiParam) setTimeout(() => _navigateToPushItem(_notiParam), 1200);
