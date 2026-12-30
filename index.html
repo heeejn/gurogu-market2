@@ -3167,6 +3167,8 @@ async function _fetchGomindRows(id) {
 }
 
 async function openDet(id) {
+  // 다른 화면에서 들어올 때는 맨 위부터 보여준다
+  if (screenHistory[screenHistory.length - 1] !== 's-det') document.getElementById('s-det').scrollTop = 0;
   curId = id;
   curItem = cachedItems.find(i => i.id === id);
   if (!curItem) curItem = { id, title: '상품', price: 0, category: '기타', emoji: '📦', seller_name: '', description: '' };
@@ -3231,8 +3233,34 @@ async function openDet(id) {
   }
 }
 
+// 같은 상품을 다시 그릴 때는 댓글 영역을 그대로 둔다.
+// 통째로 갈아끼우면 댓글이 잠깐 사라지며 화면이 짧아져 스크롤이 위로 튄다.
+function paintDet(itemId, html) {
+  const root = document.getElementById('s-det');
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  const [hdr, gallery, content] = tpl.content.children;
+  const gallerySrc = gallery.outerHTML;
+  const keep = root.dataset.item === String(itemId) && root.querySelector('.cmt-wrap');
+  if (!keep) {
+    root.replaceChildren(tpl.content);
+    root.scrollTop = 0;
+    root.dataset.item = String(itemId);
+    gallery._src = gallerySrc;
+    return;
+  }
+  const [oldHdr, oldGallery, oldContent] = root.children;
+  oldHdr.replaceWith(hdr);
+  if (oldGallery._src !== gallerySrc) { // 사진이 그대로면 다시 불러오지 않는다
+    gallery._src = gallerySrc;
+    oldGallery.replaceWith(gallery);
+  }
+  [...oldContent.children].filter(el => el !== keep).forEach(el => el.remove());
+  [...content.children].filter(el => !el.classList.contains('cmt-wrap')).forEach(el => oldContent.insertBefore(el, keep));
+}
+
 function renderDetLoading(it) {
-  document.getElementById('s-det').innerHTML = `
+  paintDet(it.id, `
   <div class="sub-hdr">
     <div class="back-btn" onclick="goBack()"><i class="ti ti-arrow-left" aria-hidden="true" style="font-size:16px;"></i></div>
     <span class="sub-title">${esc(it.category || '상품')}</span>
@@ -3250,8 +3278,7 @@ function renderDetLoading(it) {
       </div>
       <div class="cmt-list" id="_dcl"><div class="loading"><div class="spin"></div></div></div>
     </div>
-  </div>`;
-  document.getElementById('_dci').dataset.item = String(it.id);
+  </div>`);
 }
 
 function renderDet() {
@@ -3261,10 +3288,8 @@ function renderDet() {
   const liked = likedItemIds.has(it.id);
   const oldGallery = document.querySelector('#s-det .det-gallery');
   const oldGalleryScroll = oldGallery ? oldGallery.scrollLeft : 0;
-  const oldInput = document.querySelector('#s-det #_dci');
-  const draft = oldInput && oldInput.dataset.item === String(it.id) ? oldInput.value : '';
 
-  document.getElementById('s-det').innerHTML = `
+  paintDet(it.id, `
   <div class="sub-hdr">
     <div class="back-btn" onclick="goBack()"><i class="ti ti-arrow-left" aria-hidden="true" style="font-size:16px;"></i></div>
     <span class="sub-title">${esc(it.category)} ${esc(plainEmoji(it.emoji))}</span>
@@ -3315,11 +3340,7 @@ function renderDet() {
       </div>
       <div class="cmt-list" id="_dcl"><div class="loading"><div class="spin"></div></div></div>
     </div>
-  </div>`;
-
-  const newInput = document.getElementById('_dci');
-  newInput.dataset.item = String(it.id);
-  newInput.value = draft;
+  </div>`);
 
   requestAnimationFrame(() => {
     const nextGallery = document.querySelector('#s-det .det-gallery');
